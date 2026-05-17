@@ -8,13 +8,14 @@ if (!canvas || !ctx) {
 }
 
 const CELL_SIZE = 3;
-const INITIAL_ANT_COUNT = 300;
+const INITIAL_ANT_COUNT = 105;
 const MAX_ANTS = 10000;
 const ANT_UPDATE_BUDGET = 4200;
-const FOOD_SOURCE_COUNT = 5;
+const ANT_UPDATE_OPTIMIZATION_THRESHOLD = 5000;
+const FOOD_SOURCE_COUNT = 10;
 const FOOD_SOURCE_BASE_AMOUNT = 750;
 const FOOD_SOURCE_AMOUNT_VARIANCE = 900;
-const FOOD_RESPAWN_INTERVAL_SECONDS = 15;
+const FOOD_RESPAWN_INTERVAL_SECONDS = 30;
 const HOME_BASE_EXPAND_THRESHOLD = 500;
 const HOME_BASE_SPAWN_COST = 250;
 const MAX_HOME_BASES = 16;
@@ -73,6 +74,10 @@ const cellAt = (x: number, y: number): PheromoneCell => {
     const cy = clamp(Math.floor(y / CELL_SIZE), 0, rows - 1);
     let food = 0;
     let home = 0;
+    let foodCost = 0;
+    let homeCost = 0;
+    let foodCostWeight = 0;
+    let homeCostWeight = 0;
     let foodVx = 0;
     let foodVy = 0;
     let homeVx = 0;
@@ -93,17 +98,27 @@ const cellAt = (x: number, y: number): PheromoneCell => {
             foodVy += cell.foodVy * w;
             homeVx += cell.homeVx * w;
             homeVy += cell.homeVy * w;
+            if (cell.food > 0.01 && cell.foodCost > 0) {
+                foodCost += cell.foodCost * w;
+                foodCostWeight += w;
+            }
+            if (cell.home > 0.01 && cell.homeCost > 0) {
+                homeCost += cell.homeCost * w;
+                homeCostWeight += w;
+            }
             weightSum += w;
         }
     }
 
     if (weightSum <= 0) {
-        return { food: 0, home: 0, foodVx: 0, foodVy: 0, homeVx: 0, homeVy: 0 };
+        return { food: 0, home: 0, foodCost: 0, homeCost: 0, foodVx: 0, foodVy: 0, homeVx: 0, homeVy: 0 };
     }
 
     return {
         food: food / weightSum,
         home: home / weightSum,
+        foodCost: foodCostWeight > 0 ? foodCost / foodCostWeight : 0,
+        homeCost: homeCostWeight > 0 ? homeCost / homeCostWeight : 0,
         foodVx: foodVx / weightSum,
         foodVy: foodVy / weightSum,
         homeVx: homeVx / weightSum,
@@ -117,7 +132,7 @@ const cellIndexAt = (x: number, y: number): number => {
     return indexFor(cx, cy);
 };
 
-const addPheromone = (x: number, y: number, type: PheromoneType, amount: number, vx = 0, vy = 0): void => {
+const addPheromone = (x: number, y: number, type: PheromoneType, amount: number, vx = 0, vy = 0, travelTicks = 0): void => {
     const cx = clamp(Math.floor(x / CELL_SIZE), 0, cols - 1);
     const cy = clamp(Math.floor(y / CELL_SIZE), 0, rows - 1);
     const cell = grid[indexFor(cx, cy)];
@@ -125,6 +140,16 @@ const addPheromone = (x: number, y: number, type: PheromoneType, amount: number,
     const maxStrength = 30;
     const nextStrength = clamp(oldStrength + amount, 0, maxStrength);
     cell[type] = nextStrength;
+    const costKey = type === "food" ? "foodCost" : "homeCost";
+    if (travelTicks > 0) {
+        if (oldStrength <= 0.0001 || cell[costKey] <= 0) {
+            cell[costKey] = travelTicks;
+        } else {
+            const blend = clamp(amount / (nextStrength + 1e-6), 0, 1);
+            const mixed = cell[costKey] * (1 - blend) + travelTicks * blend;
+            cell[costKey] = Math.min(mixed, travelTicks);
+        }
+    }
 
     if ((type === "food" || type === "home") && nextStrength > 0) {
         const mag = Math.hypot(vx, vy);
@@ -157,6 +182,8 @@ function rebuildGrid(): void {
     grid = Array.from({ length: cols * rows }, () => ({
         food: 0,
         home: 0,
+        foodCost: 0,
+        homeCost: 0,
         foodVx: 0,
         foodVy: 0,
         homeVx: 0,
@@ -300,6 +327,8 @@ function decayPheromones(): void {
         const cell = grid[i];
         cell.food *= FOOD_DECAY;
         cell.home *= HOME_DECAY;
+        if (cell.food < 0.01) cell.foodCost = 0;
+        if (cell.home < 0.01) cell.homeCost = 0;
         cell.foodVx *= FOOD_DECAY;
         cell.foodVy *= FOOD_DECAY;
         cell.homeVx *= HOME_DECAY;
@@ -443,7 +472,10 @@ function updateAnts(dt: number): void {
     rebuildDensityGrid();
     if (ants.length === 0) return;
 
-    const batch = Math.min(ANT_UPDATE_BUDGET, ants.length);
+    const batch =
+        ants.length > ANT_UPDATE_OPTIMIZATION_THRESHOLD
+            ? Math.min(ANT_UPDATE_BUDGET, ants.length)
+            : ants.length;
     const scale = ants.length / batch;
     const scaledDt = dt * scale;
     const start = antUpdateCursor;
@@ -451,20 +483,17 @@ function updateAnts(dt: number): void {
     for (let n = 0; n < batch; n++) {
         const i = (start + n) % ants.length;
         const ant = ants[i];
-        const antHome = nearestNest(ant.x, ant.y);
-        if (!antHome) continue;
-
         ant.tick({
             dt: scaledDt,
             width,
             height,
-            nest: antHome,
+            antCount: ants.length,
+            optimizationThreshold: ANT_UPDATE_OPTIMIZATION_THRESHOLD,
             getCell: cellAt,
             cellIndexAt,
             addPheromone,
             nearestFood,
             nestAt,
-            nearestNest,
             getSharedFoodStorage,
             localDensity,
             takeFood,

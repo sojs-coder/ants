@@ -3,6 +3,8 @@ export type AntState = "SEARCHING" | "CARRYING_FOOD" | "RETURNING_HOME";
 export interface PheromoneCell {
     food: number;
     home: number;
+    foodCost: number;
+    homeCost: number;
     foodVx: number;
     foodVy: number;
     homeVx: number;
@@ -28,13 +30,13 @@ export interface AntTickContext {
     dt: number;
     width: number;
     height: number;
-    nest: Nest;
+    antCount: number;
+    optimizationThreshold: number;
     getCell: (x: number, y: number) => PheromoneCell;
     cellIndexAt: (x: number, y: number) => number;
-    addPheromone: (x: number, y: number, type: PheromoneType, amount: number, vx?: number, vy?: number) => void;
+    addPheromone: (x: number, y: number, type: PheromoneType, amount: number, vx?: number, vy?: number, travelTicks?: number) => void;
     nearestFood: (x: number, y: number) => FoodSource | null;
     nestAt: (x: number, y: number) => Nest | null;
-    nearestNest: (x: number, y: number) => Nest | null;
     getSharedFoodStorage: () => number;
     localDensity: (x: number, y: number) => number;
     takeFood: (source: FoodSource, amount: number) => number;
@@ -46,7 +48,7 @@ export interface AntTickContext {
 const TAU = Math.PI * 2;
 const HUNGER_REFILL_COST = 1;
 const FOOD_SMELL_RADIUS = 42;
-const NEST_SMELL_RADIUS = 48;
+const TRAIL_SIGNAL_STRONG_THRESHOLD = 0.75;
 
 const clamp = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
@@ -69,7 +71,7 @@ export class Ant {
     state: AntState = "SEARCHING";
 
     private speed = 42;
-    private turnRate = 3.2;
+    private turnRate = 5.0;
     private age = 0;
     private readonly size = 2;
     private loopPressure = 0;
@@ -78,6 +80,10 @@ export class Ant {
     private readonly recentTrailVectors: Array<{ x: number; y: number }> = [];
     private readonly ownHomeTrailCells = new Set<number>();
     private readonly ownFoodTrailCells = new Set<number>();
+    private readonly movementMemorySize = 14;
+    private readonly trailTrendMemorySize = 10;
+    private ticksFromBase = 0;
+    private ticksFromFood = 0;
 
     constructor(x: number, y: number, colonyId: number) {
         this.x = x;
@@ -113,12 +119,19 @@ export class Ant {
 
         const currentNest = ctx.nestAt(this.x, this.y);
         const nearestFood = ctx.nearestFood(this.x, this.y);
+        const tickUnits = ctx.dt * 60;
+        if (currentNest) {
+            this.ticksFromBase = 0;
+        } else if (!this.carryingFood) {
+            this.ticksFromBase += tickUnits;
+        }
 
         if (this.carryingFood && currentNest) {
             this.carryingFood = false;
             this.state = "SEARCHING";
             this.energy = clamp(this.energy + 30, 0, 100);
             ctx.deliverFood(1, currentNest);
+            this.ticksFromFood = 0;
         }
 
         if (currentNest && this.hunger >= hungryThreshold) {
@@ -135,6 +148,7 @@ export class Ant {
                 this.carryingFood = true;
                 this.state = "CARRYING_FOOD";
                 this.hunger = clamp(this.hunger - 12, 0, 200);
+                this.ticksFromFood = 0;
             }
         }
 
@@ -149,17 +163,18 @@ export class Ant {
         const cellIndex = ctx.cellIndexAt(this.x, this.y);
         if (this.state === "SEARCHING") {
             if (!this.ownHomeTrailCells.has(cellIndex)) {
-                ctx.addPheromone(this.x, this.y, "home", 0.24, Math.cos(this.heading), Math.sin(this.heading));
+                ctx.addPheromone(this.x, this.y, "home", 0.24, Math.cos(this.heading), Math.sin(this.heading), this.ticksFromBase);
                 this.ownHomeTrailCells.add(cellIndex);
             }
         } else if (this.state === "CARRYING_FOOD") {
             if (!this.ownFoodTrailCells.has(cellIndex)) {
-                ctx.addPheromone(this.x, this.y, "food", 0.36, Math.cos(this.heading), Math.sin(this.heading));
+                ctx.addPheromone(this.x, this.y, "food", 0.36, Math.cos(this.heading), Math.sin(this.heading), this.ticksFromFood);
                 this.ownFoodTrailCells.add(cellIndex);
             }
+            this.ticksFromFood += tickUnits;
         } else {
             if (!this.ownHomeTrailCells.has(cellIndex)) {
-                ctx.addPheromone(this.x, this.y, "home", 0.16, Math.cos(this.heading), Math.sin(this.heading));
+                ctx.addPheromone(this.x, this.y, "home", 0.16, Math.cos(this.heading), Math.sin(this.heading), this.ticksFromBase);
                 this.ownHomeTrailCells.add(cellIndex);
             }
         }
@@ -186,7 +201,7 @@ export class Ant {
         this.y = clamp(this.y, 0, ctx.height - 1);
 
         this.recentPath.push({ x: this.x, y: this.y });
-        if (this.recentPath.length > 8) {
+        if (this.recentPath.length > this.movementMemorySize) {
             this.recentPath.shift();
         }
 
@@ -205,7 +220,8 @@ export class Ant {
     }
 
     private chooseHeading(ctx: AntTickContext, hungry: boolean): number {
-        const candidates = 24
+        const optimizedSteering = ctx.antCount > ctx.optimizationThreshold;
+        const candidates = optimizedSteering ? 24 : 20;
         const sampleDistance = 15;
         const trend = this.averageTrailTrend();
         const trendMag = Math.hypot(trend.x, trend.y);
@@ -217,10 +233,15 @@ export class Ant {
         const foodDx = nearestFood ? nearestFood.x - this.x : 0;
         const foodDy = nearestFood ? nearestFood.y - this.y : 0;
         const foodDist = nearestFood ? Math.hypot(foodDx, foodDy) : Number.POSITIVE_INFINITY;
-        const homeTarget = ctx.nearestNest(this.x, this.y) ?? ctx.nest;
-        const nestDx0 = homeTarget.x - this.x;
-        const nestDy0 = homeTarget.y - this.y;
-        const nestDist0 = Math.hypot(nestDx0, nestDy0);
+        const currentCell = ctx.getCell(this.x, this.y);
+        const localTrailSignal =
+            this.state === "SEARCHING" ? currentCell.food : currentCell.home;
+        const currentTrailCost =
+            this.state === "SEARCHING" ? currentCell.foodCost : currentCell.homeCost;
+        const trailSignal = Math.max(localTrailSignal, trendMag);
+        const trailConfidence = clamp(trailSignal / TRAIL_SIGNAL_STRONG_THRESHOLD, 0, 1);
+        const explorationScale = optimizedSteering ? 0.45 : 1.1;
+        const scoreNoiseScale = (1 - trailConfidence) * explorationScale + 0.16;
 
         let bestHeading = this.heading;
         let bestScore = Number.NEGATIVE_INFINITY;
@@ -239,40 +260,34 @@ export class Ant {
 
             if (this.state === "SEARCHING") {
                 score += this.reverseTrailAlignment(hdx, hdy, -cell.foodVx, -cell.foodVy, cell.food, 4.3);
+                score += this.preferLowerTravelCost(currentTrailCost, cell.foodCost, cell.food, optimizedSteering ? 2.4 : 1.8);
                 score -= 0.38 * density;
             } else if (this.state === "CARRYING_FOOD") {
                 score += this.reverseTrailAlignment(hdx, hdy, -cell.homeVx, -cell.homeVy, cell.home, 4.6);
+                score += this.preferLowerTravelCost(currentTrailCost, cell.homeCost, cell.home, optimizedSteering ? 2.8 : 2.2);
                 score -= 0.45 * density;
             } else {
                 score += this.reverseTrailAlignment(hdx, hdy, -cell.homeVx, -cell.homeVy, cell.home, 4.9);
+                score += this.preferLowerTravelCost(currentTrailCost, cell.homeCost, cell.home, optimizedSteering ? 3.1 : 2.4);
                 score -= 0.48 * density;
             }
 
             if (trendMag > 1e-6) {
-                score += (hdx * tx + hdy * ty) * 5.2;
+                score += (hdx * tx + hdy * ty) * (optimizedSteering ? 5.2 : 3.2);
             }
 
-            score += (hdx * currentHx + hdy * currentHy) * 1.9;
+            score += (hdx * currentHx + hdy * currentHy) * (optimizedSteering ? 1.9 : 0.9);
+
+            if (this.state === "SEARCHING" && !optimizedSteering) {
+                // Keep exploratory motion alive below optimization threshold.
+                score += (ctx.random() - 0.5) * 1.6;
+            }
+            // Small stochasticity keeps alternate corridors discoverable.
+            score += (ctx.random() - 0.5) * scoreNoiseScale;
 
             if (hungry) {
                 score += 1.8 * Math.log(1 + cell.home);
                 score += 0.9 * Math.log(1 + cell.food);
-            }
-
-            const localTarget = ctx.nearestNest(sx, sy) ?? homeTarget;
-            const nestDx = localTarget.x - sx;
-            const nestDy = localTarget.y - sy;
-            const distToNest = Math.hypot(nestDx, nestDy);
-            if (this.state === "RETURNING_HOME" || this.state === "CARRYING_FOOD") {
-                score += 220 / (distToNest + 30);
-                const invDist = distToNest > 1e-6 ? 1 / distToNest : 1;
-                const toNestX = nestDx * invDist;
-                const toNestY = nestDy * invDist;
-                const nestAlign = hdx * toNestX + hdy * toNestY;
-                score += nestAlign * 3.5;
-                if (cell.home < 0.2) {
-                    score += nestAlign * 7.5;
-                }
             }
 
             if (this.state === "SEARCHING" && nearestFood && foodDist <= FOOD_SMELL_RADIUS) {
@@ -281,14 +296,6 @@ export class Ant {
                 const toFoodY = foodDy * invFoodDist;
                 const foodAlign = hdx * toFoodX + hdy * toFoodY;
                 score += foodAlign * 11;
-            }
-
-            if ((this.state === "CARRYING_FOOD" || this.state === "RETURNING_HOME") && nestDist0 <= NEST_SMELL_RADIUS) {
-                const invNestDist = nestDist0 > 1e-6 ? 1 / nestDist0 : 1;
-                const toNestX = nestDx0 * invNestDist;
-                const toNestY = nestDy0 * invNestDist;
-                const nestAlignNear = hdx * toNestX + hdy * toNestY;
-                score += nestAlignNear * 12;
             }
 
             if (this.recentPath.some((p) => sqDist(p.x, p.y, sx, sy) < 16)) {
@@ -301,12 +308,19 @@ export class Ant {
             }
         }
 
-        const currentCell = ctx.getCell(this.x, this.y);
-        const localTrailSignal =
-            this.state === "SEARCHING" ? currentCell.food : currentCell.home;
         const hasTrailSignal = trendMag > 0.18 || localTrailSignal > 0.15;
-        const noiseScale = hasTrailSignal ? 0.004 : 0.028;
+        const noiseScale = hasTrailSignal
+            ? (optimizedSteering ? 0.014 : 0.03)
+            : (optimizedSteering ? 0.028 : 0.07);
         return bestHeading + (ctx.random() - 0.5) * noiseScale;
+    }
+
+    private preferLowerTravelCost(currentCost: number, candidateCost: number, candidateStrength: number, gain: number): number {
+        if (candidateStrength <= 0.03 || candidateCost <= 0) return 0;
+        if (currentCost <= 0) {
+            return gain / (1 + candidateCost * 0.1);
+        }
+        return (currentCost - candidateCost) * gain * 0.08;
     }
 
     private reverseTrailAlignment(
@@ -337,7 +351,7 @@ export class Ant {
 
     private pushTrailVector(x: number, y: number): void {
         this.recentTrailVectors.push({ x, y });
-        if (this.recentTrailVectors.length > 5) {
+        if (this.recentTrailVectors.length > this.trailTrendMemorySize) {
             this.recentTrailVectors.shift();
         }
     }
